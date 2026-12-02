@@ -1,8 +1,16 @@
-## 1.9.2
-
-- Maintenance release.
-
 # Changelog
+
+## [1.9.3] - 2026-12-02
+
+### Changed
+
+- Example app: no analyzer warnings on Flutter 3.50, which deprecates `package:flutter/material.dart`. Library code is unchanged, and the minimum SDK stays the same.
+
+## [1.9.2] - 2026-12-02
+
+### Changed
+
+- CI builds a fresh app with this plugin on iOS (Swift Package Manager on and off) and Android. No library changes.
 
 ## [1.9.1] - 2026-10-15
 
