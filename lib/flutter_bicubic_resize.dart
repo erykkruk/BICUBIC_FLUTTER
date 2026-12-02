@@ -44,4 +44,10 @@
 library;
 
 export 'src/bicubic_resizer.dart';
+export 'src/letterbox.dart'
+    show
+        LetterboxTransform,
+        LetterboxedImage,
+        LetterboxedTensor,
+        kLetterboxPadValue;
 export 'src/normalization_preset.dart';

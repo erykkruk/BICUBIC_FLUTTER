@@ -13,6 +13,7 @@ Complete API reference for `flutter_bicubic_resize`.
   - [resizeRgba](#resizergba) / [resizeRgbaAsync](#async-methods)
   - [resize](#resize) / [resizeAsync](#async-methods)
   - [resizeForModel](#resizeformodel) / [resizeForModelAsync](#async-methods)
+  - [letterboxForModel](#letterboxformodel) / [letterboxRgb](#letterboxformodel) / [computeLetterbox](#letterboxformodel)
   - [detectFormat](#detectformat)
   - [getImageInfo](#getimageinfo) / [getImageInfoAsync](#async-methods)
   - [resizeFile](#resizefile) / [resizeFileAsync](#async-methods)
@@ -386,6 +387,65 @@ final tensor = BicubicResizer.resizeForModel(
   meanR: 0.5, meanG: 0.5, meanB: 0.5,
   stdR: 0.5, stdG: 0.5, stdB: 0.5,
 );
+```
+
+---
+
+### letterboxForModel
+
+Letterbox an image for a detection model: resize it without distortion so the
+whole image fits the canvas, pad the rest (grey `114` by default, as in
+Ultralytics YOLO) and normalize. Returns a `LetterboxedTensor` with the
+`tensor` and the `transform` that maps model boxes back onto the photo.
+
+```dart
+static LetterboxedTensor letterboxForModel({
+  required Uint8List bytes,
+  required int outputWidth,
+  required int outputHeight,
+  NormalizationType normalization = NormalizationType.none,
+  ChannelOrder channelOrder = ChannelOrder.rgb,
+  TensorLayout layout = TensorLayout.hwc,
+  int padR = 114,
+  int padG = 114,
+  int padB = 114,
+  CropAnchor anchor = CropAnchor.center,
+  bool allowUpscale = true,
+  BicubicFilter filter = BicubicFilter.catmullRom,
+  bool applyExifOrientation = true,
+  double meanR = 0.0, double meanG = 0.0, double meanB = 0.0,
+  double stdR = 1.0, double stdG = 1.0, double stdB = 1.0,
+})
+```
+
+| Parameter | Description |
+|-----------|-------------|
+| `padR`, `padG`, `padB` | Padding colour, 0-255, normalized like the image |
+| `anchor` | Where the image sits on the canvas: `center` splits the padding (YOLO), `topLeft` puts it right and below (TF Object Detection API) |
+| `allowUpscale` | `false` keeps images smaller than the canvas at their size |
+
+Related methods:
+
+- `letterboxForModelPreset(bytes, preset)`: input size and normalization from a `NormalizationPreset`, for example `NormalizationPreset.yolo`.
+- `letterboxForModelPresetBatch(images, preset)`: the same for a list, in parallel isolates.
+- `letterboxRgb(bytes, outputWidth, outputHeight)`: uint8 RGB (HWC) canvas for quantized TFLite detectors, returned as `LetterboxedImage`.
+- `computeLetterbox(sourceWidth, sourceHeight, targetWidth, targetHeight)`: the `LetterboxTransform` only, no decoding.
+- Async variants: `letterboxForModelAsync`, `letterboxForModelPresetAsync`, `letterboxRgbAsync`.
+
+`LetterboxTransform` exposes `contentWidth`, `contentHeight`, `padLeft`,
+`padTop`, `padRight`, `padBottom`, `scaleX`, `scaleY`, and maps coordinates
+with `toSourceRect` (clamped to the image), `toSourcePoint` and
+`fromSourcePoint`.
+
+**Example:**
+
+```dart
+final input = BicubicResizer.letterboxForModelPreset(
+  bytes: photoBytes,
+  preset: NormalizationPreset.yolo,
+);
+// ... run the model on input.tensor, get a box (x1, y1, x2, y2) ...
+final box = input.transform.toSourceRect(x1, y1, x2, y2);
 ```
 
 ---
