@@ -38,6 +38,10 @@ enum NormalizationPreset {
   /// Ultralytics YOLO detection models (v5 through v11).
   ///
   /// `pixel / 255.0` into `[0.0, 1.0]`, RGB, CHW, 640x640.
+  ///
+  /// YOLO is trained on letterboxed input: prefer
+  /// [BicubicResizer.letterboxForModelPreset], which keeps the whole image
+  /// and returns the transform for mapping boxes back.
   yolo,
 
   /// OpenAI CLIP / OpenCLIP image encoders.

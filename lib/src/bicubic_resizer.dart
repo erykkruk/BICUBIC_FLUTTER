@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
+import 'letterbox.dart';
 import 'native_bindings.dart';
 import 'normalization_preset.dart';
 
@@ -950,18 +951,7 @@ class BicubicResizer {
     double stdG = 1.0,
     double stdB = 1.0,
   }) {
-    // Validate custom normalization std values
-    if (normalization == NormalizationType.custom) {
-      if (stdR == 0.0) {
-        throw ArgumentError.value(stdR, 'stdR', 'must not be zero');
-      }
-      if (stdG == 0.0) {
-        throw ArgumentError.value(stdG, 'stdG', 'must not be zero');
-      }
-      if (stdB == 0.0) {
-        throw ArgumentError.value(stdB, 'stdB', 'must not be zero');
-      }
-    }
+    _checkCustomStd(normalization, stdR, stdG, stdB);
 
     // First, get the raw RGB pixels using existing resize pipeline
     final Uint8List rgbBytes = _resizeToRgb(
@@ -978,6 +968,55 @@ class BicubicResizer {
       applyExifOrientation: applyExifOrientation,
     );
 
+    return _normalizeRgb(
+      rgbBytes: rgbBytes,
+      pixelCount: outputWidth * outputHeight,
+      normalization: normalization,
+      channelOrder: channelOrder,
+      layout: layout,
+      meanR: meanR,
+      meanG: meanG,
+      meanB: meanB,
+      stdR: stdR,
+      stdG: stdG,
+      stdB: stdB,
+    );
+  }
+
+  /// Throws [ArgumentError] when a [NormalizationType.custom] std is zero.
+  static void _checkCustomStd(
+    NormalizationType normalization,
+    double stdR,
+    double stdG,
+    double stdB,
+  ) {
+    if (normalization == NormalizationType.custom) {
+      if (stdR == 0.0) {
+        throw ArgumentError.value(stdR, 'stdR', 'must not be zero');
+      }
+      if (stdG == 0.0) {
+        throw ArgumentError.value(stdG, 'stdG', 'must not be zero');
+      }
+      if (stdB == 0.0) {
+        throw ArgumentError.value(stdB, 'stdB', 'must not be zero');
+      }
+    }
+  }
+
+  /// Converts interleaved RGB bytes into a normalized float tensor.
+  static Float32List _normalizeRgb({
+    required Uint8List rgbBytes,
+    required int pixelCount,
+    required NormalizationType normalization,
+    required ChannelOrder channelOrder,
+    required TensorLayout layout,
+    required double meanR,
+    required double meanG,
+    required double meanB,
+    required double stdR,
+    required double stdG,
+    required double stdB,
+  }) {
     // Pre-compute scale and offset for optimized normalization
     // Formula: output = pixel * scale + offset
     // This avoids divisions in the hot loop
@@ -1023,7 +1062,6 @@ class BicubicResizer {
     }
 
     // Allocate output buffer
-    final int pixelCount = outputWidth * outputHeight;
     final Float32List output = Float32List(pixelCount * 3);
     final bool isBgr = channelOrder == ChannelOrder.bgr;
 
@@ -1905,6 +1943,442 @@ class BicubicResizer {
       );
     }
     return BicubicDimensions(width: outputWidth, height: outputHeight);
+  }
+
+  // ============================================================================
+  // Letterbox (aspect-preserving resize + padding for detection models)
+  // ============================================================================
+
+  /// Computes where a [sourceWidth] x [sourceHeight] image lands when it is
+  /// letterboxed into a [targetWidth] x [targetHeight] canvas, without
+  /// decoding anything.
+  ///
+  /// The image is scaled by `min(targetWidth / sourceWidth,
+  /// targetHeight / sourceHeight)` so it fits whole, and the leftover space
+  /// becomes padding. [anchor] places the image on the canvas:
+  /// [CropAnchor.center] (the default) splits the padding evenly like
+  /// Ultralytics YOLO, [CropAnchor.topLeft] puts all of it right and below
+  /// like the TensorFlow Object Detection API.
+  ///
+  /// With [allowUpscale] `false` an image smaller than the canvas keeps its
+  /// size and is only padded.
+  ///
+  /// ```dart
+  /// final transform = BicubicResizer.computeLetterbox(
+  ///   sourceWidth: 1280,
+  ///   sourceHeight: 720,
+  ///   targetWidth: 640,
+  ///   targetHeight: 640,
+  /// );
+  /// // 640x360 image, 140 rows of padding above and below
+  /// ```
+  ///
+  /// Throws [ArgumentError] if any dimension is not positive.
+  static LetterboxTransform computeLetterbox({
+    required int sourceWidth,
+    required int sourceHeight,
+    required int targetWidth,
+    required int targetHeight,
+    bool allowUpscale = true,
+    CropAnchor anchor = CropAnchor.center,
+  }) {
+    return computeLetterboxTransform(
+      sourceWidth: sourceWidth,
+      sourceHeight: sourceHeight,
+      targetWidth: targetWidth,
+      targetHeight: targetHeight,
+      allowUpscale: allowUpscale,
+      anchor: anchor,
+    );
+  }
+
+  /// Letterbox an image into [outputWidth] x [outputHeight] raw RGB bytes.
+  ///
+  /// Unlike [resizeForModel], which crops to the output aspect ratio, a
+  /// letterbox keeps the whole image: it is resized without distortion to
+  /// fit the canvas and the rest is filled with ([padR], [padG], [padB]),
+  /// grey `114` by default as in Ultralytics YOLO. Nothing at the edges of
+  /// the photo is lost, which matters for object detection.
+  ///
+  /// The result carries the interleaved RGB (HWC) canvas, the input of
+  /// quantized uint8 TFLite detectors, and the [LetterboxTransform] that maps
+  /// the model's boxes back onto the original image:
+  ///
+  /// ```dart
+  /// final input = BicubicResizer.letterboxRgb(
+  ///   bytes: photoBytes,
+  ///   outputWidth: 320,
+  ///   outputHeight: 320,
+  /// );
+  /// // ... run the model on input.rgb ...
+  /// final box = input.transform.toSourceRect(x1, y1, x2, y2);
+  /// ```
+  ///
+  /// [anchor] and [allowUpscale] work as in [computeLetterbox]. The source
+  /// size is read with [getImageInfo] (header only) and, when
+  /// [applyExifOrientation] is `true`, taken after EXIF rotation, so boxes
+  /// map onto the photo as the user sees it.
+  ///
+  /// Throws [ArgumentError] if an output dimension is not positive or a pad
+  /// value is outside 0-255, [UnsupportedImageFormatException] if the input
+  /// is not JPEG or PNG, and [BicubicResizeException] if decoding fails.
+  static LetterboxedImage letterboxRgb({
+    required Uint8List bytes,
+    required int outputWidth,
+    required int outputHeight,
+    int padR = kLetterboxPadValue,
+    int padG = kLetterboxPadValue,
+    int padB = kLetterboxPadValue,
+    CropAnchor anchor = CropAnchor.center,
+    bool allowUpscale = true,
+    BicubicFilter filter = BicubicFilter.catmullRom,
+    bool applyExifOrientation = true,
+  }) {
+    checkPadChannel(padR, 'padR');
+    checkPadChannel(padG, 'padG');
+    checkPadChannel(padB, 'padB');
+    if (outputWidth <= 0 || outputHeight <= 0) {
+      throw ArgumentError(
+        'outputWidth and outputHeight must be positive, '
+        'got ${outputWidth}x$outputHeight',
+      );
+    }
+
+    final info = getImageInfo(bytes);
+    final transform = computeLetterboxTransform(
+      sourceWidth: applyExifOrientation ? info.orientedWidth : info.width,
+      sourceHeight: applyExifOrientation ? info.orientedHeight : info.height,
+      targetWidth: outputWidth,
+      targetHeight: outputHeight,
+      allowUpscale: allowUpscale,
+      anchor: anchor,
+    );
+
+    final content = _resizeToRgb(
+      bytes: bytes,
+      outputWidth: transform.contentWidth,
+      outputHeight: transform.contentHeight,
+      filter: filter,
+      cropAspectRatio: CropAspectRatio.original,
+      applyExifOrientation: applyExifOrientation,
+    );
+
+    return LetterboxedImage(
+      rgb: composeLetterbox(
+        content: content,
+        transform: transform,
+        padR: padR,
+        padG: padG,
+        padB: padB,
+      ),
+      transform: transform,
+    );
+  }
+
+  /// Async version of [letterboxRgb]. Runs in a separate isolate.
+  static Future<LetterboxedImage> letterboxRgbAsync({
+    required Uint8List bytes,
+    required int outputWidth,
+    required int outputHeight,
+    int padR = kLetterboxPadValue,
+    int padG = kLetterboxPadValue,
+    int padB = kLetterboxPadValue,
+    CropAnchor anchor = CropAnchor.center,
+    bool allowUpscale = true,
+    BicubicFilter filter = BicubicFilter.catmullRom,
+    bool applyExifOrientation = true,
+  }) {
+    return Isolate.run(
+      () => letterboxRgb(
+        bytes: bytes,
+        outputWidth: outputWidth,
+        outputHeight: outputHeight,
+        padR: padR,
+        padG: padG,
+        padB: padB,
+        anchor: anchor,
+        allowUpscale: allowUpscale,
+        filter: filter,
+        applyExifOrientation: applyExifOrientation,
+      ),
+    );
+  }
+
+  /// Letterbox an image and normalize it into a model tensor.
+  ///
+  /// The detection-model counterpart of [resizeForModel]: the image is
+  /// letterboxed as in [letterboxRgb] (whole image kept, padded with
+  /// ([padR], [padG], [padB])), then normalized exactly like
+  /// [resizeForModel] does. The padding is normalized too, so a grey 114
+  /// pad becomes `114 / 255` with [NormalizationType.simple], matching what
+  /// YOLO was trained on.
+  ///
+  /// ```dart
+  /// final input = BicubicResizer.letterboxForModel(
+  ///   bytes: photoBytes,
+  ///   outputWidth: 640,
+  ///   outputHeight: 640,
+  ///   normalization: NormalizationType.simple,
+  ///   layout: TensorLayout.chw,
+  /// );
+  /// // ... run the model on input.tensor ...
+  /// final box = input.transform.toSourceRect(x1, y1, x2, y2);
+  /// ```
+  ///
+  /// Throws [ArgumentError] for the cases listed on [letterboxRgb] and when
+  /// [normalization] is [NormalizationType.custom] with a zero std value.
+  static LetterboxedTensor letterboxForModel({
+    required Uint8List bytes,
+    required int outputWidth,
+    required int outputHeight,
+    NormalizationType normalization = NormalizationType.none,
+    ChannelOrder channelOrder = ChannelOrder.rgb,
+    TensorLayout layout = TensorLayout.hwc,
+    int padR = kLetterboxPadValue,
+    int padG = kLetterboxPadValue,
+    int padB = kLetterboxPadValue,
+    CropAnchor anchor = CropAnchor.center,
+    bool allowUpscale = true,
+    BicubicFilter filter = BicubicFilter.catmullRom,
+    bool applyExifOrientation = true,
+    double meanR = 0.0,
+    double meanG = 0.0,
+    double meanB = 0.0,
+    double stdR = 1.0,
+    double stdG = 1.0,
+    double stdB = 1.0,
+  }) {
+    _checkCustomStd(normalization, stdR, stdG, stdB);
+
+    final image = letterboxRgb(
+      bytes: bytes,
+      outputWidth: outputWidth,
+      outputHeight: outputHeight,
+      padR: padR,
+      padG: padG,
+      padB: padB,
+      anchor: anchor,
+      allowUpscale: allowUpscale,
+      filter: filter,
+      applyExifOrientation: applyExifOrientation,
+    );
+
+    return LetterboxedTensor(
+      tensor: _normalizeRgb(
+        rgbBytes: image.rgb,
+        pixelCount: outputWidth * outputHeight,
+        normalization: normalization,
+        channelOrder: channelOrder,
+        layout: layout,
+        meanR: meanR,
+        meanG: meanG,
+        meanB: meanB,
+        stdR: stdR,
+        stdG: stdG,
+        stdB: stdB,
+      ),
+      transform: image.transform,
+    );
+  }
+
+  /// Async version of [letterboxForModel]. Runs in a separate isolate.
+  static Future<LetterboxedTensor> letterboxForModelAsync({
+    required Uint8List bytes,
+    required int outputWidth,
+    required int outputHeight,
+    NormalizationType normalization = NormalizationType.none,
+    ChannelOrder channelOrder = ChannelOrder.rgb,
+    TensorLayout layout = TensorLayout.hwc,
+    int padR = kLetterboxPadValue,
+    int padG = kLetterboxPadValue,
+    int padB = kLetterboxPadValue,
+    CropAnchor anchor = CropAnchor.center,
+    bool allowUpscale = true,
+    BicubicFilter filter = BicubicFilter.catmullRom,
+    bool applyExifOrientation = true,
+    double meanR = 0.0,
+    double meanG = 0.0,
+    double meanB = 0.0,
+    double stdR = 1.0,
+    double stdG = 1.0,
+    double stdB = 1.0,
+  }) {
+    return Isolate.run(
+      () => letterboxForModel(
+        bytes: bytes,
+        outputWidth: outputWidth,
+        outputHeight: outputHeight,
+        normalization: normalization,
+        channelOrder: channelOrder,
+        layout: layout,
+        padR: padR,
+        padG: padG,
+        padB: padB,
+        anchor: anchor,
+        allowUpscale: allowUpscale,
+        filter: filter,
+        applyExifOrientation: applyExifOrientation,
+        meanR: meanR,
+        meanG: meanG,
+        meanB: meanB,
+        stdR: stdR,
+        stdG: stdG,
+        stdB: stdB,
+      ),
+    );
+  }
+
+  /// Letterbox and normalize an image with a ready-made
+  /// [NormalizationPreset].
+  ///
+  /// The letterbox counterpart of [resizeForModelPreset], and the
+  /// preprocessing Ultralytics YOLO models expect:
+  ///
+  /// ```dart
+  /// final input = BicubicResizer.letterboxForModelPreset(
+  ///   bytes: photoBytes,
+  ///   preset: NormalizationPreset.yolo,
+  /// );
+  /// ```
+  ///
+  /// [outputWidth] and [outputHeight] override the preset input size as in
+  /// [resizeForModelPreset]; the rest matches [letterboxForModel].
+  ///
+  /// Throws [ArgumentError] if only one of [outputWidth] / [outputHeight] is
+  /// provided, or for the cases listed on [letterboxRgb].
+  static LetterboxedTensor letterboxForModelPreset({
+    required Uint8List bytes,
+    required NormalizationPreset preset,
+    int? outputWidth,
+    int? outputHeight,
+    int padR = kLetterboxPadValue,
+    int padG = kLetterboxPadValue,
+    int padB = kLetterboxPadValue,
+    CropAnchor anchor = CropAnchor.center,
+    bool allowUpscale = true,
+    BicubicFilter filter = BicubicFilter.catmullRom,
+    bool applyExifOrientation = true,
+  }) {
+    final size = _presetOutputSize(preset, outputWidth, outputHeight);
+    final mean = preset.mean;
+    final std = preset.std;
+
+    return letterboxForModel(
+      bytes: bytes,
+      outputWidth: size.width,
+      outputHeight: size.height,
+      normalization: preset.normalization,
+      channelOrder: preset.channelOrder,
+      layout: preset.layout,
+      padR: padR,
+      padG: padG,
+      padB: padB,
+      anchor: anchor,
+      allowUpscale: allowUpscale,
+      filter: filter,
+      applyExifOrientation: applyExifOrientation,
+      meanR: mean[0],
+      meanG: mean[1],
+      meanB: mean[2],
+      stdR: std[0],
+      stdG: std[1],
+      stdB: std[2],
+    );
+  }
+
+  /// Async version of [letterboxForModelPreset]. Runs in a separate isolate.
+  static Future<LetterboxedTensor> letterboxForModelPresetAsync({
+    required Uint8List bytes,
+    required NormalizationPreset preset,
+    int? outputWidth,
+    int? outputHeight,
+    int padR = kLetterboxPadValue,
+    int padG = kLetterboxPadValue,
+    int padB = kLetterboxPadValue,
+    CropAnchor anchor = CropAnchor.center,
+    bool allowUpscale = true,
+    BicubicFilter filter = BicubicFilter.catmullRom,
+    bool applyExifOrientation = true,
+  }) {
+    // Validate on the calling isolate so the caller gets a synchronous
+    // ArgumentError instead of an opaque isolate failure.
+    _presetOutputSize(preset, outputWidth, outputHeight);
+
+    return Isolate.run(
+      () => letterboxForModelPreset(
+        bytes: bytes,
+        preset: preset,
+        outputWidth: outputWidth,
+        outputHeight: outputHeight,
+        padR: padR,
+        padG: padG,
+        padB: padB,
+        anchor: anchor,
+        allowUpscale: allowUpscale,
+        filter: filter,
+        applyExifOrientation: applyExifOrientation,
+      ),
+    );
+  }
+
+  /// Letterbox a list of images into model tensors for one model family, in
+  /// parallel.
+  ///
+  /// Combines [letterboxForModelPreset] with the batching of
+  /// [resizeForModelPresetBatch]: ordered results, [concurrency],
+  /// [onProgress] and fail-fast behave the same. Every result carries its
+  /// own [LetterboxTransform], since images of different sizes get
+  /// different padding.
+  ///
+  /// ```dart
+  /// final inputs = await BicubicResizer.letterboxForModelPresetBatch(
+  ///   images: frames,
+  ///   preset: NormalizationPreset.yolo,
+  /// );
+  /// ```
+  ///
+  /// Throws [ArgumentError] if [concurrency] is not positive or if the
+  /// output size override is invalid (see [resizeForModelPreset]).
+  static Future<List<LetterboxedTensor>> letterboxForModelPresetBatch({
+    required List<Uint8List> images,
+    required NormalizationPreset preset,
+    int? outputWidth,
+    int? outputHeight,
+    int padR = kLetterboxPadValue,
+    int padG = kLetterboxPadValue,
+    int padB = kLetterboxPadValue,
+    CropAnchor anchor = CropAnchor.center,
+    bool allowUpscale = true,
+    BicubicFilter filter = BicubicFilter.catmullRom,
+    bool applyExifOrientation = true,
+    int? concurrency,
+    void Function(int completed, int total)? onProgress,
+  }) {
+    _presetOutputSize(preset, outputWidth, outputHeight);
+
+    return _runBatch<LetterboxedTensor>(
+      total: images.length,
+      concurrency: concurrency,
+      onProgress: onProgress,
+      task: (index) {
+        final bytes = images[index];
+        return Isolate.run(
+          () => letterboxForModelPreset(
+            bytes: bytes,
+            preset: preset,
+            outputWidth: outputWidth,
+            outputHeight: outputHeight,
+            padR: padR,
+            padG: padG,
+            padB: padB,
+            anchor: anchor,
+            allowUpscale: allowUpscale,
+            filter: filter,
+            applyExifOrientation: applyExifOrientation,
+          ),
+        );
+      },
+    );
   }
 
   // ============================================================================

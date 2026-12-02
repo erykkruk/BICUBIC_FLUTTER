@@ -25,6 +25,7 @@ Full hosted documentation lives on codigee.com:
 - **PNG compression control** - adjustable compression level
 - **ML preprocessing** - tensor normalization (ImageNet, centered, custom), HWC/CHW layouts, RGB/BGR ordering
 - **ML model presets** - `mobileNet`, `resNet`, `efficientNet`, `yolo`, `openClip` in one argument
+- **Letterbox for detection models** - aspect-preserving resize with padding (YOLO style) and box mapping back to the photo
 - **Batch processing** - resize whole lists in parallel across isolates, with progress reporting
 - **Async wrappers** - all methods available as `*Async()` variants using `Isolate.run()`
 - **Specific error codes** - descriptive `BicubicResizeException` with native error mapping
@@ -39,7 +40,7 @@ Add to your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  flutter_bicubic_resize: ^1.9.1
+  flutter_bicubic_resize: ^1.10.0
 ```
 
 Or run:
@@ -305,6 +306,60 @@ print(preset.label);         // YOLO
 All presets are RGB. BGR models still need an explicit `channelOrder` on
 `resizeForModel`.
 
+### Letterbox for detection models (YOLO, SSD, EfficientDet)
+
+`resizeForModel` crops the image to the model's aspect ratio, so objects near
+the edges of a 16:9 photo never reach a square detector. A letterbox keeps the
+whole image: it is resized without distortion and the rest of the canvas is
+padded (grey `114` by default, like Ultralytics). The result also carries the
+transform that maps the model's boxes back onto the original photo:
+
+```dart
+final input = BicubicResizer.letterboxForModelPreset(
+  bytes: photoBytes,
+  preset: NormalizationPreset.yolo, // 640x640, [0, 1], CHW
+);
+
+// ... run the model on input.tensor ...
+
+// A box from the model, in 640x640 canvas pixels, back in photo pixels
+// (EXIF orientation applied, clamped to the photo).
+final box = input.transform.toSourceRect(x1, y1, x2, y2);
+```
+
+Other entry points:
+
+```dart
+// Full control over size and normalization
+final input = BicubicResizer.letterboxForModel(
+  bytes: photoBytes,
+  outputWidth: 512,
+  outputHeight: 512,
+  normalization: NormalizationType.imageNet,
+  anchor: CropAnchor.topLeft, // pad right and below (TF Object Detection API)
+  padR: 0, padG: 0, padB: 0,  // black padding
+);
+
+// uint8 RGB canvas for quantized TFLite detectors
+final LetterboxedImage image = BicubicResizer.letterboxRgb(
+  bytes: photoBytes,
+  outputWidth: 320,
+  outputHeight: 320,
+);
+
+// Only the geometry, without decoding
+final transform = BicubicResizer.computeLetterbox(
+  sourceWidth: 1280,
+  sourceHeight: 720,
+  targetWidth: 640,
+  targetHeight: 640,
+);
+// transform.contentHeight == 360, transform.padTop == 140
+```
+
+Async and batch variants: `letterboxRgbAsync`, `letterboxForModelAsync`,
+`letterboxForModelPresetAsync`, `letterboxForModelPresetBatch`.
+
 ### Batch processing
 
 Process a whole list of images in parallel across isolates. Results keep the
@@ -558,9 +613,10 @@ Perfect for ML preprocessing (OpenCLIP, ResNet, etc.) where consistent results w
 
 ## Requirements
 
-- Flutter 3.0+
+- Flutter 3.24+ (Dart 3.5+)
 - Android SDK 21+
-- iOS 11.0+
+- iOS 13.0+
+- macOS 10.15+
 
 ## Sponsor
 

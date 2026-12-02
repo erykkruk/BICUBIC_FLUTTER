@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.10.0] - 2026-12-02
+
+### Added
+
+- **Letterbox preprocessing for detection models.** `resizeForModel` crops to the model's aspect ratio, so with the `yolo` preset objects near the edges of a wide photo were cut off before the detector saw them. Ultralytics YOLO, SSD and EfficientDet expect a letterbox instead: the whole image resized without distortion and the rest of the canvas padded. New entry points:
+  - `letterboxForModel()` and `letterboxForModelPreset()` return a `LetterboxedTensor` (normalized tensor plus the transform).
+  - `letterboxRgb()` returns a `LetterboxedImage` with the uint8 RGB canvas, for quantized TFLite detectors.
+  - `letterboxForModelPresetBatch()` processes a list in parallel isolates, and every method has an `*Async` variant.
+  - `computeLetterbox()` computes the geometry without decoding.
+- **`LetterboxTransform`** maps the model's boxes back onto the photo (`toSourceRect`, clamped to the image, plus `toSourcePoint` and `fromSourcePoint`). It uses the EXIF-oriented size, so boxes land where the user sees them. Padding defaults to Ultralytics grey 114 (`kLetterboxPadValue`) and splits odd padding the same way. Pad colour, anchor (centre, or top-left for the TensorFlow Object Detection API) and upscaling are configurable.
+
+### Changed
+
+- README: the requirements list now matches the package constraints (Flutter 3.24+, iOS 13.0+, macOS 10.15+).
+
+No changes to existing APIs or native code.
+
 ## [1.9.3] - 2026-12-02
 
 ### Changed

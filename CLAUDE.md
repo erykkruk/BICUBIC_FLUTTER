@@ -38,6 +38,7 @@ lib/
     bicubic_resizer.dart        # public API, enums, errors, isolate batch helpers
     native_bindings.dart        # FFI typedefs + DynamicLibrary loading
     normalization_preset.dart   # ML presets
+    letterbox.dart              # letterbox geometry, transform and result types
 src/                            # canonical C sources (resize.c, resize.h, stb headers)
 ios/flutter_bicubic_resize/Sources/flutter_bicubic_resize/   # COPY of src/ for iOS
 macos/Classes/                  # COPY of src/ for macOS
