@@ -1,3 +1,7 @@
+## 1.9.2
+
+- Maintenance release.
+
 # Changelog
 
 ## [1.9.1] - 2026-10-15
