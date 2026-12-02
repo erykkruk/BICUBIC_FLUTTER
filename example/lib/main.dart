@@ -1,4 +1,6 @@
 import 'package:flutter/foundation.dart';
+// package:material_ui needs Flutter 3.47+, so keep material.dart for older SDKs.
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_bicubic_resize/flutter_bicubic_resize.dart';
 import 'package:image_picker/image_picker.dart';
